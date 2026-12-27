@@ -9,6 +9,7 @@ NGINX_BIN="${NGINX_BIN:-}"
 command -v curl >/dev/null 2>&1 || { echo "curl is required." >&2; exit 1; }
 
 TMP="$(mktemp -d)"
+mkdir -p "$TMP/logs"
 PORT="$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')"
 NODE_PID=""
 NGINX_PID=""
@@ -56,28 +57,35 @@ http {
 }
 EOF
 
+  "$NGINX_BIN" -t -p "$TMP/" -c "$TMP/nginx-$mode.conf" >/dev/null
   "$NGINX_BIN" -p "$TMP/" -c "$TMP/nginx-$mode.conf" >"$TMP/nginx-$mode.log" 2>&1 &
   NGINX_PID=$!
 
+  READY=0
+  for _ in $(seq 1 100); do
+    CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 0.2 "http://127.0.0.1:$PORT/not-mcp" 2>/dev/null || true)"
+    if [[ -n "$CODE" && "$CODE" != "000" ]]; then READY=1; break; fi
+    kill -0 "$NGINX_PID" 2>/dev/null || { cat "$TMP/nginx-$mode.log"; cat "$TMP/node-$mode.log"; exit 1; }
+    sleep 0.02
+  done
+  [[ "$READY" -eq 1 ]] || { echo "Nginx did not start"; cat "$TMP/nginx-$mode.log"; exit 1; }
+
   for request_no in 1 2; do
     BODY="{\"jsonrpc\":\"2.0\",\"id\":$request_no,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"nginx-$mode-$request_no\",\"region\":\"eu-west\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
-    RESPONSE=""
-    for _ in $(seq 1 100); do
-      if RESPONSE="$(curl --http1.1 -fsS --max-time 5 "http://127.0.0.1:$PORT/mcp" \
-        -H 'Content-Type: application/json' \
-        -H 'Accept: application/json, text/event-stream' \
-        -H 'MCP-Protocol-Version: 2026-07-28' \
-        -H 'Mcp-Method: tools/call' \
-        -H 'Mcp-Name: echo' \
-        -H 'Mcp-Param-Region: eu-west' \
-        --data-binary "$BODY" 2>/dev/null)"; then
-        break
-      fi
-      kill -0 "$NGINX_PID" 2>/dev/null || { cat "$TMP/nginx-$mode.log" "$TMP/node-$mode.log"; exit 1; }
-      sleep 0.05
-    done
+    RESPONSE="$(curl --http1.1 -fsS --max-time 5 "http://127.0.0.1:$PORT/mcp" \
+      -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' \
+      -H 'MCP-Protocol-Version: 2026-07-28' \
+      -H 'Mcp-Method: tools/call' \
+      -H 'Mcp-Name: echo' \
+      -H 'Mcp-Param-Region: eu-west' \
+      --data-binary "$BODY")" || {
+        echo "Nginx variant $mode request $request_no failed" >&2
+        cat "$TMP/nginx-$mode.log" "$TMP/node-$mode.log" >&2
+        exit 1
+      }
     [[ "$RESPONSE" == *"nginx-$mode-$request_no (region=eu-west, enabled=false)"* ]] || {
-      echo "Nginx variant $mode request $request_no failed: $RESPONSE" >&2
+      echo "Nginx variant $mode returned an unexpected response: $RESPONSE" >&2
       cat "$TMP/nginx-$mode.log" "$TMP/node-$mode.log" >&2
       exit 1
     }

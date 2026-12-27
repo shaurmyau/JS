@@ -122,7 +122,7 @@ NGINX_BIN=/path/to/matching/nginx npm run test:nginx
 - TLS is rejected: after Nginx terminates TLS, the handed-off raw TCP descriptor contains encrypted TLS records rather than the decoded HTTP stream.
 - Variant A uses Node's private `socket._handle._consumed` switch to replay the original bytes into the HTTP parser. This is version-sensitive; variant B avoids that private API and is preferred.
 - Variant B requires `Content-Length` or `Transfer-Encoding: chunked`, rejects `Expect: 100-continue` and ambiguous framing, and enforces `MCP_MAX_BODY`.
-- Nginx passes the raw header block plus bytes already prefetched into its header buffer. Further body bytes remain on the handed-off client TCP socket. The Node addon uses `MSG_PEEK | MSG_TRUNC` to size the next seqpacket message and receives exactly one SCM_RIGHTS descriptor.
+- Nginx builds a canonical header block from the parsed request metadata and passes it with bytes already prefetched into the body buffer. Further body bytes remain on the handed-off client TCP socket. The Node addon uses `MSG_PEEK | MSG_TRUNC` to size the next seqpacket message and receives exactly one SCM_RIGHTS descriptor.
 
 ## Specification
 

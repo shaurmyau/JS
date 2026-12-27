@@ -50,6 +50,7 @@ static ngx_table_elt_t *ngx_http_mcp_fd_find_header(ngx_http_request_t *r, const
 static ngx_int_t ngx_http_mcp_fd_connect(ngx_http_mcp_fd_loc_conf_t *conf);
 static ngx_uint_t ngx_http_mcp_fd_route_id(ngx_http_mcp_fd_loc_conf_t *conf, ngx_str_t method);
 static ngx_int_t ngx_http_mcp_fd_send(ngx_http_request_t *r, ngx_http_mcp_fd_loc_conf_t *conf);
+static ngx_int_t ngx_http_mcp_fd_build_headers(ngx_http_request_t *r, u_char **data, size_t *len);
 
 static ngx_command_t ngx_http_mcp_fd_commands[] = {
     { ngx_string("mcp_fd_pass"),
@@ -292,11 +293,82 @@ ngx_http_mcp_fd_connect(ngx_http_mcp_fd_loc_conf_t *conf)
 }
 
 static ngx_int_t
+ngx_http_mcp_fd_build_headers(ngx_http_request_t *r, u_char **data, size_t *len)
+{
+    ngx_list_part_t *part;
+    ngx_table_elt_t *header;
+    ngx_uint_t i;
+    size_t size;
+    u_char *p;
+
+    size = r->method_name.len + 1 + r->unparsed_uri.len + 1
+           + r->http_protocol.len + 4;
+
+    part = &r->headers_in.headers.part;
+    for (i = 0; ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) break;
+            part = part->next;
+            header = part->elts;
+            i = 0;
+        } else {
+            header = part->elts;
+        }
+
+        if (header[i].hash == 0) continue;
+        if (header[i].key.len > SIZE_MAX - size - 4
+            || header[i].value.len > SIZE_MAX - size - header[i].key.len - 4) {
+            return NGX_ERROR;
+        }
+        size += header[i].key.len + 2 + header[i].value.len + 2;
+    }
+
+    if (size > 65536u) return NGX_ERROR;
+    p = ngx_pnalloc(r->pool, size);
+    if (p == NULL) return NGX_ERROR;
+
+    p = ngx_cpymem(p, r->method_name.data, r->method_name.len);
+    *p++ = ' ';
+    p = ngx_cpymem(p, r->unparsed_uri.data, r->unparsed_uri.len);
+    *p++ = ' ';
+    p = ngx_cpymem(p, r->http_protocol.data, r->http_protocol.len);
+    *p++ = '\r';
+    *p++ = '\n';
+
+    part = &r->headers_in.headers.part;
+    for (i = 0; ; i++) {
+        if (i >= part->nelts) {
+            if (part->next == NULL) break;
+            part = part->next;
+            header = part->elts;
+            i = 0;
+        } else {
+            header = part->elts;
+        }
+
+        if (header[i].hash == 0) continue;
+        p = ngx_cpymem(p, header[i].key.data, header[i].key.len);
+        *p++ = ':';
+        *p++ = ' ';
+        p = ngx_cpymem(p, header[i].value.data, header[i].value.len);
+        *p++ = '\r';
+        *p++ = '\n';
+    }
+
+    *p++ = '\r';
+    *p++ = '\n';
+    *data = p - size;
+    *len = size;
+    return NGX_OK;
+}
+
+static ngx_int_t
 ngx_http_mcp_fd_send(ngx_http_request_t *r, ngx_http_mcp_fd_loc_conf_t *conf)
 {
     ngx_connection_t *c = r->connection;
     ngx_buf_t *b = r->header_in;
     ngx_table_elt_t *method;
+    u_char *header_block;
     ngx_http_mcp_fd_frame_t frame;
     struct msghdr msg;
     struct iovec iov[3];
@@ -309,15 +381,21 @@ ngx_http_mcp_fd_send(ngx_http_request_t *r, ngx_http_mcp_fd_loc_conf_t *conf)
     ssize_t sent;
     ngx_uint_t route_id = 0;
 
-    if (b == NULL || r->request_start == NULL || b->pos < r->request_start
-        || b->last < b->pos)
-    {
+    if (b == NULL || b->last < b->pos) {
         return NGX_ERROR;
     }
 
-    header_len = (size_t) (b->pos - r->request_start);
+    /*
+     * Nginx's HTTP parser mutates bytes in header_in while tokenizing fields.
+     * Rebuild a canonical HTTP/1.x header block from the parsed request and
+     * headers instead of replaying the modified input buffer.
+     */
+    if (ngx_http_mcp_fd_build_headers(r, &header_block, &header_len) != NGX_OK) {
+        return NGX_ERROR;
+    }
     leftover_len = (size_t) (b->last - b->pos);
-    if (header_len > UINT32_MAX || leftover_len > UINT32_MAX) {
+    if (header_len > UINT32_MAX || leftover_len > UINT32_MAX
+        || sizeof(frame) + header_len + leftover_len > 65536u) {
         return NGX_ERROR;
     }
 
@@ -338,7 +416,7 @@ ngx_http_mcp_fd_send(ngx_http_request_t *r, ngx_http_mcp_fd_loc_conf_t *conf)
     ngx_memzero(&control, sizeof(control));
     iov[0].iov_base = &frame;
     iov[0].iov_len = sizeof(frame);
-    iov[1].iov_base = r->request_start;
+    iov[1].iov_base = header_block;
     iov[1].iov_len = header_len;
     iov[2].iov_base = b->pos;
     iov[2].iov_len = leftover_len;
