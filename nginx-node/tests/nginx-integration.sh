@@ -38,7 +38,7 @@ load_module $ROOT/build/ngx_http_mcp_fd_module.so;
 daemon off;
 master_process off;
 pid $TMP/nginx-$mode.pid;
-error_log stderr notice;
+error_log stderr info;
 events { worker_connections 128; }
 http {
   access_log off;
@@ -80,14 +80,14 @@ EOF
       -H 'Mcp-Method: tools/call' \
       -H 'Mcp-Name: echo' \
       -H 'Mcp-Param-Region: eu-west' \
-      --data-binary "$BODY")" || {
+      --data-binary "$BODY" -v 2>"$TMP/curl-$mode-$request_no.log")" || {
         echo "Nginx variant $mode request $request_no failed" >&2
-        cat "$TMP/nginx-$mode.log" "$TMP/node-$mode.log" >&2
+        cat "$TMP/curl-$mode-$request_no.log" "$TMP/nginx-$mode.log" "$TMP/node-$mode.log" >&2
         exit 1
       }
     [[ "$RESPONSE" == *"nginx-$mode-$request_no (region=eu-west, enabled=false)"* ]] || {
       echo "Nginx variant $mode returned an unexpected response: $RESPONSE" >&2
-      cat "$TMP/nginx-$mode.log" "$TMP/node-$mode.log" >&2
+      cat "$TMP/curl-$mode-$request_no.log" "$TMP/nginx-$mode.log" "$TMP/node-$mode.log" >&2
       exit 1
     }
   done
