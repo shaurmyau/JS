@@ -502,6 +502,13 @@ ngx_http_mcp_fd_handler(ngx_http_request_t *r)
      * request with Nginx's internal close status so Nginx closes only its
      * own descriptor; the duplicated descriptor remains valid in Node.js.
      */
+    /*
+     * Do not let Nginx reuse this HTTP/1.x connection or linger-read its body:
+     * Node owns the duplicated descriptor and is the only process allowed to
+     * consume the remaining request bytes after the handoff.
+     */
+    r->keepalive = 0;
+    r->lingering_close = 0;
     ngx_http_finalize_request(r, NGX_HTTP_CLOSE);
     return NGX_DONE;
 }
