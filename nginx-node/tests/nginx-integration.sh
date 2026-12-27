@@ -53,6 +53,7 @@ http {
       mcp_fd_route_method resources/list 4;
       mcp_fd_route_method server/discover 5;
     }
+    location / { return 404; }
   }
 }
 EOF
@@ -72,7 +73,7 @@ EOF
 
   for request_no in 1 2; do
     BODY="{\"jsonrpc\":\"2.0\",\"id\":$request_no,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"nginx-$mode-$request_no\",\"region\":\"eu-west\"},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
-    RESPONSE="$(curl --http1.1 -fsS --max-time 5 "http://127.0.0.1:$PORT/mcp" \
+    RESPONSE="$(curl --http1.1 -sS --max-time 5 "http://127.0.0.1:$PORT/mcp" \
       -H 'Content-Type: application/json' \
       -H 'Accept: application/json, text/event-stream' \
       -H 'MCP-Protocol-Version: 2026-07-28' \
