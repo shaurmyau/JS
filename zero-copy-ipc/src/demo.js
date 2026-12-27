@@ -103,19 +103,25 @@ try {
       await new Promise(resolve => writer.child.stdin.once('drain', resolve));
     }
   }
+
   writer.child.stdin.end();
   const writerCode = await waitExit(writer.child);
   if (writerCode !== 0) throw new Error(`writer exited with code ${writerCode}`);
 
+  // Writer shutdown closes each reader's control socket. Readers drain the
+  // final range, flush their sink and exit. The DB connection is closed before
+  // this process opens a read-only connection to verify the committed rows.
+  const readerCodes = await Promise.all(readers.map(item => waitExit(item.child)));
+  if (readerCodes.some(code => code !== 0 && code !== null)) {
+    throw new Error(`reader exited unexpectedly: ${readerCodes.join(', ')}`);
+  }
+
+  collector.child.kill('SIGTERM');
+  const collectorCode = await waitExit(collector.child);
+  if (collectorCode !== 0 && collectorCode !== null) throw new Error(`UDP collector exited with ${collectorCode}`);
+
   await waitForSinks(20);
   console.log(`Demo complete: 20 records delivered to log, SQLite and UDP outputs in ${DATA}`);
-
-  for (const item of readers) item.child.kill('SIGTERM');
-  collector.child.kill('SIGTERM');
-  const codes = await Promise.all([...readers, collector].map(item => waitExit(item.child)));
-  if (codes.some(code => code !== 0 && code !== null && code !== 143)) {
-    throw new Error(`reader or collector exited unexpectedly: ${codes.join(', ')}`);
-  }
 } catch (error) {
   console.error(`[demo] ${error.stack ?? error}`);
   process.exitCode = 1;

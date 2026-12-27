@@ -13,9 +13,8 @@ const insert = db.prepare('INSERT INTO events(received_at, payload) VALUES (?, ?
 const pending = [];
 let closed = false;
 
-function flush() {
-  if (pending.length === 0 || closed) return;
-  const batch = pending.splice(0, pending.length);
+function writeBatch(batch) {
+  if (batch.length === 0) return;
   db.exec('BEGIN');
   try {
     for (const payload of batch) insert.run(Date.now(), payload);
@@ -26,29 +25,29 @@ function flush() {
   }
 }
 
+function flush() {
+  if (pending.length === 0 || closed) return;
+  writeBatch(pending.splice(0, pending.length));
+}
+
 const child = startNativeReader('db', payload => {
   pending.push(payload.toString('utf8'));
   if (pending.length >= 64) flush();
 });
 const flushTimer = setInterval(flush, 25);
 flushTimer.unref();
-function stop() {
+
+function stop(signalChild = true) {
   if (closed) return;
   closed = true;
   clearInterval(flushTimer);
-  const batch = pending.splice(0, pending.length);
-  if (batch.length) {
-    db.exec('BEGIN');
-    try {
-      for (const payload of batch) insert.run(Date.now(), payload);
-      db.exec('COMMIT');
-    } catch (error) {
-      db.exec('ROLLBACK');
-      console.error(`[reader-db] final batch failed: ${error.message}`);
-    }
-  }
-  child.kill('SIGTERM');
+  writeBatch(pending.splice(0, pending.length));
   db.close();
+  if (signalChild) child.kill('SIGTERM');
 }
-process.once('SIGINT', stop);
-process.once('SIGTERM', stop);
+
+// On writer shutdown the native reader drains the final published range and
+// exits normally. Commit the last partial batch and close SQLite before exit.
+child.once('exit', () => stop(false));
+process.once('SIGINT', () => stop());
+process.once('SIGTERM', () => stop());
