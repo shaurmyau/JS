@@ -153,7 +153,7 @@ export async function handleVariantB(fd, headerBlock, leftover, routeId = 0, onS
       return;
     }
     const response = await dispatchMcp(body);
-    writeResponse(socket, response.error?.code === -32601 ? 404 : 200, response);
+    writeResponse(socket, 200, response);
   } catch (error) {
     try { writeResponse(socket, 400, jsonRpcError(undefined, -32700, error.message)); }
     catch { socket.destroy(); }

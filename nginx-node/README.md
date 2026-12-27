@@ -104,23 +104,26 @@ For `tools/call`, `resources/read` and `prompts/get`, `Mcp-Name` mirrors `params
 ## Tests
 
 ```bash
-npm test                    # Node-side MCP/protocol tests
-npm run build:addon         # compile the N-API SCM_RIGHTS/epoll addon
-npm run test:handoff        # real Unix SCM_RIGHTS + TCP descriptor smoke test for A and B
+npm test
+npm run build:addon
+npm run test:handoff
+NGINX_BIN=/path/to/matching/nginx npm run test:nginx
 ```
 
-`test:handoff` runs the Node receiver and transfers real connected TCP descriptors through `SCM_RIGHTS`; it verifies an end-to-end response for both modes. It does not replace testing against a built Nginx binary.
+- `test:handoff` transfers two real TCP descriptors over one persistent Unix `SOCK_SEQPACKET` channel for each A/B mode. It checks packet boundaries, preread body bytes and complete responses.
+- `test:nginx` starts the built Nginx binary with this dynamic module, sends two HTTP requests through the same worker channel, and checks the response for both A and B. Build the module and Nginx binary from a compatible source/configuration before running it.
 
 ## Scope and limitations
 
-- This is a compact **reference/demo MCP endpoint**, not a full general-purpose MCP server. It validates the 2026-07-28 Streamable HTTP request-header mirroring rules and demonstrates `initialize`, `tools/list`, one `tools/call` tool (`echo`), `resources/read`, `prompts/get` and `ping`.
-- JSON responses are implemented; SSE streaming and general long-running task support are not implemented.
-- The transport accepts HTTP/1.0 and HTTP/1.1 only. HTTP/2 is rejected because a multiplexed HTTP/2 stream cannot be transferred as a standalone TCP descriptor.
-- TLS is rejected: after Nginx terminates TLS, the handed-off raw TCP descriptor contains encrypted TLS records rather than the decoded HTTP stream. Put TLS termination and this demo on separate layers only after adding an explicit plaintext handoff design.
-- Variant A uses Node's internal `socket._handle._consumed` switch to make the HTTP parser consume the bytes restored with `unshift()`. This was smoke-tested with Node 22.16; it is a deliberately small but version-sensitive integration point. Variant B avoids this private Node API and is preferred.
-- Variant B currently requires `Content-Length` or `Transfer-Encoding: chunked`, rejects `Expect: 100-continue`, rejects ambiguous request framing, and enforces the body limit.
-- The module transfers only after Nginx has parsed the header block. Header/body bytes already prefetched into Nginx's header buffer are included as `leftover`; subsequent body data stays on the handed-off TCP socket.
+- This is a compact **reference/demo endpoint**, not a complete MCP server. It implements `server/discover`, `tools/list`, one `tools/call` tool (`echo`), `resources/list` and `resources/read`. The 2026-07-28 `initialize` handshake and `ping` method are intentionally absent.
+- It validates `MCP-Protocol-Version` on every POST, the request `Mcp-Method` and applicable `Mcp-Name`, request `params._meta`, supported `Accept` values, Origin allowlisting and the demo tool's `x-mcp-header` mirrors. Accepted notification POSTs receive `202` with no body; the revision does not define their request-only mirror-header requirements.
+- Responses are JSON only. SSE responses, `subscriptions/listen`, authentication and long-running task support are outside this demonstration.
+- The transport accepts plain HTTP/1.0 and HTTP/1.1 only. HTTP/2 is rejected because a multiplexed HTTP/2 stream cannot be transferred as a standalone TCP descriptor.
+- TLS is rejected: after Nginx terminates TLS, the handed-off raw TCP descriptor contains encrypted TLS records rather than the decoded HTTP stream.
+- Variant A uses Node's private `socket._handle._consumed` switch to replay the original bytes into the HTTP parser. This is version-sensitive; variant B avoids that private API and is preferred.
+- Variant B requires `Content-Length` or `Transfer-Encoding: chunked`, rejects `Expect: 100-continue` and ambiguous framing, and enforces `MCP_MAX_BODY`.
+- Nginx passes the raw header block plus bytes already prefetched into its header buffer. Further body bytes remain on the handed-off client TCP socket. The Node addon uses `MSG_PEEK | MSG_TRUNC` to size the next seqpacket message and receives exactly one SCM_RIGHTS descriptor.
 
 ## Specification
 
-The transport checks are based on the [MCP Streamable HTTP specification, revision 2026-07-28](https://modelcontextprotocol.org/specification/2026-07-28/basic/transports/streamable-http).
+The request-header rules are based on the [MCP Streamable HTTP specification, revision 2026-07-28](https://modelcontextprotocol.org/specification/2026-07-28/basic/transports/streamable-http). The supported RPC surface is intentionally smaller than the full specification.

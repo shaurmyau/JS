@@ -1,15 +1,17 @@
 {
   "name": "linux-mcp-ipc-assignment",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Two independent Linux projects: Nginx/Node MCP FD handoff and memfd multi-reader IPC",
+  "description": "Two independent Linux demos: Nginx/Node MCP FD handoff and memfd multi-reader IPC",
   "scripts": {
     "test": "npm --prefix nginx-node test && npm --prefix zero-copy-ipc test",
     "build:nginx-node-addon": "npm --prefix nginx-node run build:addon",
     "build:nginx-module": "npm --prefix nginx-node run build:nginx",
     "build:ipc": "npm --prefix zero-copy-ipc run build",
     "demo:ipc": "npm --prefix zero-copy-ipc run demo",
-    "test:handoff": "python3 nginx-node/tests/handoff-smoke.py"
+    "test:handoff": "python3 nginx-node/tests/handoff-smoke.py",
+    "test:nginx": "npm --prefix nginx-node run test:nginx",
+    "test:ipc-stress": "npm --prefix zero-copy-ipc run test:stress"
   },
   "engines": { "node": ">=22.16" }
 }

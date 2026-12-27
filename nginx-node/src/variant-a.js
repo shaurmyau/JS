@@ -73,7 +73,7 @@ export function createVariantAServer() {
       return;
     }
     const response = await dispatchMcp(body);
-    reply(res, response.error?.code === -32601 ? 404 : 200, response);
+    reply(res, 200, response);
   });
 
   server.on('clientError', (error, socket) => {

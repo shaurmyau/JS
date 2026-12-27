@@ -12,16 +12,33 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Build native components
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl libpcre2-dev zlib1g-dev libssl-dev
+      - name: Build Node addon and IPC
         run: |
           NODE_ROOT="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
           NODE_INCLUDE="$NODE_ROOT/include/node" npm run build:nginx-node-addon
           npm run build:ipc
+      - name: Build pinned Nginx and dynamic module
+        run: |
+          VERSION=1.26.3
+          curl -fsSL "https://nginx.org/download/nginx-$VERSION.tar.gz" -o "$RUNNER_TEMP/nginx.tar.gz"
+          tar -xzf "$RUNNER_TEMP/nginx.tar.gz" -C "$RUNNER_TEMP"
+          SOURCE="$RUNNER_TEMP/nginx-$VERSION"
+          NGINX_SOURCE_DIR="$SOURCE" NGINX_CONFIGURE_ARGS='--with-compat' DEST="$GITHUB_WORKSPACE/nginx-node/build" npm run build:nginx-module
+          make -C "$SOURCE" -j"$(nproc)"
+          echo "NGINX_BIN=$SOURCE/objs/nginx" >> "$GITHUB_ENV"
       - name: Unit tests
         run: npm test
-      - name: SCM_RIGHTS A/B integration test
+      - name: SCM_RIGHTS A/B descriptor handoff
         run: npm run test:handoff
-      - name: Multi-reader IPC integration demo
+      - name: Real Nginx to Node A/B integration
+        run: npm --prefix nginx-node run test:nginx
+      - name: IPC overflow, crash and reconnect stress
+        run: npm --prefix zero-copy-ipc run test:stress
+      - name: Multi-reader IPC demonstration
         run: |
           npm run demo:ipc
           test "$(wc -l < zero-copy-ipc/data/log.txt)" -eq 20

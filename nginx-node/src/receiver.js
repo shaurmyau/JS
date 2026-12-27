@@ -18,16 +18,16 @@ export class FdReceiver {
 
   async loop() {
     while (!this.stopping) {
-      const fds = [this.listenerFd, ...this.clients];
       let readyFd;
       try {
-        readyFd = await native.waitReadable(fds, 1000);
+        readyFd = await native.waitReadable([this.listenerFd, ...this.clients], 1000);
       } catch (error) {
         if (this.stopping) break;
-        console.error(`[fd-receiver] epoll wait failed: ${error.message}`);
+        console.error(`[fd-receiver] epoll: ${error.message}`);
         continue;
       }
       if (this.stopping || readyFd < 0) continue;
+
       if (readyFd === this.listenerFd) {
         for (;;) {
           const fd = native.accept(this.listenerFd);
@@ -37,22 +37,27 @@ export class FdReceiver {
         continue;
       }
       if (!this.clients.has(readyFd)) continue;
-      let message;
+
+      let packet;
       try {
-        message = native.recv(readyFd);
+        packet = native.recv(readyFd);
       } catch (error) {
-        console.error(`[fd-receiver] recvmsg failed: ${error.message}`);
-      }
-      if (!message) {
+        console.error(`[fd-receiver] recvmsg: ${error.message}`);
         this.clients.delete(readyFd);
         try { fs.closeSync(readyFd); } catch {}
         continue;
       }
-      const task = Promise.resolve().then(() => this.onPacket(message.fd, message.payload));
+      if (!packet) {
+        this.clients.delete(readyFd);
+        try { fs.closeSync(readyFd); } catch {}
+        continue;
+      }
+
+      const task = Promise.resolve().then(() => this.onPacket(packet.fd, packet.payload));
       this.pending.add(task);
       task.catch(error => {
         console.error(`[fd-receiver] packet rejected: ${error.stack ?? error}`);
-        try { fs.closeSync(message.fd); } catch {}
+        try { fs.closeSync(packet.fd); } catch {}
       }).finally(() => this.pending.delete(task));
     }
   }

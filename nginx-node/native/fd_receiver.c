@@ -2,8 +2,8 @@
 #include <node_api.h>
 
 #include <errno.h>
-#include <stdio.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -14,87 +14,129 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define MCPFD_MAX_PACKET (256u * 1024u)
-#define MCPFD_MAX_RIGHTS 8
+#define MAX_PACKET (64u * 1024u)
+#define MAX_RIGHTS 8
+#define MAX_FDS 256
 
 typedef struct {
-    napi_env env;
     napi_deferred deferred;
     napi_async_work work;
-    int *fds;
-    size_t count;
     int timeout_ms;
     int ready_fd;
     int error_no;
 } wait_job_t;
 
-static void throw_errno(napi_env env, const char *operation)
+static int epoll_fd = -1;
+static int registered_fds[MAX_FDS];
+static size_t registered_count;
+
+static int has_fd(const int *fds, size_t count, int fd)
+{
+    size_t i;
+    for (i = 0; i < count; i++) if (fds[i] == fd) return 1;
+    return 0;
+}
+
+static int update_epoll(const int *fds, size_t count)
+{
+    size_t i, kept = 0;
+    struct epoll_event event;
+
+    if (epoll_fd == -1) {
+        epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+        if (epoll_fd == -1) return -1;
+    }
+    for (i = 0; i < registered_count; i++) {
+        if (has_fd(fds, count, registered_fds[i])) {
+            registered_fds[kept++] = registered_fds[i];
+        } else {
+            (void) epoll_ctl(epoll_fd, EPOLL_CTL_DEL, registered_fds[i], NULL);
+        }
+    }
+    registered_count = kept;
+
+    memset(&event, 0, sizeof(event));
+    event.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
+    for (i = 0; i < count; i++) {
+        int rc;
+        event.data.fd = fds[i];
+        if (has_fd(registered_fds, registered_count, fds[i])) {
+            rc = epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fds[i], &event);
+            if (rc == -1 && errno == ENOENT) rc = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fds[i], &event);
+        } else {
+            rc = epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fds[i], &event);
+            if (rc == -1 && errno == EEXIST) rc = epoll_ctl(epoll_fd, EPOLL_CTL_MOD, fds[i], &event);
+        }
+        if (rc == -1) return -1;
+        if (!has_fd(registered_fds, registered_count, fds[i])) {
+            if (registered_count == MAX_FDS) { errno = ENOSPC; return -1; }
+            registered_fds[registered_count++] = fds[i];
+        }
+    }
+    return 0;
+}
+
+static void cleanup_epoll(void *data)
+{
+    (void) data;
+    if (epoll_fd >= 0) close(epoll_fd);
+    epoll_fd = -1;
+    registered_count = 0;
+}
+
+static void throw_errno(napi_env env, const char *what)
 {
     char message[256];
-    snprintf(message, sizeof(message), "%s: %s", operation, strerror(errno));
+    snprintf(message, sizeof(message), "%s: %s", what, strerror(errno));
     napi_throw_error(env, NULL, message);
 }
 
-
-static void close_received_rights(struct msghdr *msg)
+static void close_rights(struct msghdr *msg)
 {
     struct cmsghdr *cmsg;
-    for (cmsg = CMSG_FIRSTHDR(msg); cmsg != NULL; cmsg = CMSG_NXTHDR(msg, cmsg)) {
+    for (cmsg = CMSG_FIRSTHDR(msg); cmsg; cmsg = CMSG_NXTHDR(msg, cmsg)) {
         size_t count, i;
         if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS
             || cmsg->cmsg_len < CMSG_LEN(0)) continue;
         count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         for (i = 0; i < count; i++) {
-            int received;
-            memcpy(&received, (char *) CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
-            close(received);
+            int fd;
+            memcpy(&fd, (char *) CMSG_DATA(cmsg) + i * sizeof(int), sizeof(fd));
+            close(fd);
         }
     }
 }
 
 static napi_value js_listen(napi_env env, napi_callback_info info)
 {
-    size_t argc = 1;
+    size_t argc = 1, length = 0;
     napi_value argv[1], result;
-    size_t path_len = 0;
-    char *path = NULL;
-    int fd;
     struct sockaddr_un address;
+    char *path;
+    int fd;
 
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    if (argc != 1 || napi_get_value_string_utf8(env, argv[0], NULL, 0, &path_len) != napi_ok
-        || path_len == 0 || path_len >= sizeof(address.sun_path)) {
-        napi_throw_type_error(env, NULL, "listen(path): path must fit in sockaddr_un");
+    if (argc != 1 || napi_get_value_string_utf8(env, argv[0], NULL, 0, &length) != napi_ok
+        || length == 0 || length >= sizeof(address.sun_path)) {
+        napi_throw_type_error(env, NULL, "listen(path): invalid Unix socket path");
         return NULL;
     }
-
-    path = calloc(path_len + 1, 1);
-    if (path == NULL) {
-        napi_throw_error(env, NULL, "out of memory");
-        return NULL;
-    }
-    napi_get_value_string_utf8(env, argv[0], path, path_len + 1, &path_len);
+    path = calloc(length + 1, 1);
+    if (path == NULL) { napi_throw_error(env, NULL, "out of memory"); return NULL; }
+    napi_get_value_string_utf8(env, argv[0], path, length + 1, &length);
 
     fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd == -1) {
-        free(path);
-        throw_errno(env, "socket(AF_UNIX, SOCK_SEQPACKET)");
-        return NULL;
-    }
-
+    if (fd == -1) { free(path); throw_errno(env, "socket"); return NULL; }
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, path_len + 1);
+    memcpy(address.sun_path, path, length + 1);
     unlink(path);
     if (bind(fd, (struct sockaddr *) &address,
-             (socklen_t) (offsetof(struct sockaddr_un, sun_path) + path_len + 1)) == -1
+             (socklen_t) (offsetof(struct sockaddr_un, sun_path) + length + 1)) == -1
         || chmod(path, 0600) == -1 || listen(fd, 128) == -1) {
         int saved = errno;
-        close(fd);
-        unlink(path);
-        free(path);
-        errno = saved;
-        throw_errno(env, "bind/listen Unix seqpacket socket");
+        close(fd); unlink(path); free(path); errno = saved;
+        throw_errno(env, "bind/listen");
         return NULL;
     }
     free(path);
@@ -107,17 +149,17 @@ static napi_value js_accept(napi_env env, napi_callback_info info)
     size_t argc = 1;
     napi_value argv[1], result;
     int listener, fd;
-
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     if (argc != 1 || napi_get_value_int32(env, argv[0], &listener) != napi_ok) {
-        napi_throw_type_error(env, NULL, "accept(fd): fd must be an integer");
+        napi_throw_type_error(env, NULL, "accept(fd): expected integer descriptor");
         return NULL;
     }
     fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (fd == -1 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-        throw_errno(env, "accept4");
-        return NULL;
+    if (fd == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        napi_create_int32(env, -1, &result);
+        return result;
     }
+    if (fd == -1) { throw_errno(env, "accept4"); return NULL; }
     napi_create_int32(env, fd, &result);
     return result;
 }
@@ -126,78 +168,93 @@ static napi_value js_recv(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
     napi_value argv[1], result, buffer, fd_value;
-    int control_fd, received_fd = -1;
-    uint8_t *payload;
+    int socket_fd, received_fd = -1, rights_count = 0;
+    uint8_t probe;
+    struct iovec peek_iov = { .iov_base = &probe, .iov_len = sizeof(probe) };
+    struct msghdr peek_msg;
     struct iovec iov;
     struct msghdr msg;
-    union {
-        struct cmsghdr align;
-        char bytes[CMSG_SPACE(sizeof(int) * MCPFD_MAX_RIGHTS)];
-    } control;
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int) * MAX_RIGHTS)]; } control;
     struct cmsghdr *cmsg;
-    ssize_t n;
-    int i, count = 0;
+    ssize_t packet_size, n;
+    uint8_t discard[1];
 
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    if (argc != 1 || napi_get_value_int32(env, argv[0], &control_fd) != napi_ok) {
-        napi_throw_type_error(env, NULL, "recv(fd): fd must be an integer");
+    if (argc != 1 || napi_get_value_int32(env, argv[0], &socket_fd) != napi_ok) {
+        napi_throw_type_error(env, NULL, "recv(fd): expected integer descriptor");
         return NULL;
     }
-    payload = malloc(MCPFD_MAX_PACKET);
-    if (payload == NULL) {
-        napi_throw_error(env, NULL, "out of memory");
-        return NULL;
+
+    /* MSG_PEEK|MSG_TRUNC returns the next SOCK_SEQPACKET message size without
+       consuming its SCM_RIGHTS control message or copying the payload. */
+    memset(&peek_msg, 0, sizeof(peek_msg));
+    peek_msg.msg_iov = &peek_iov;
+    peek_msg.msg_iovlen = 1;
+    packet_size = recvmsg(socket_fd, &peek_msg, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT);
+    if (packet_size == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        napi_get_null(env, &result);
+        return result;
     }
+    if (packet_size == 0) { napi_get_null(env, &result); return result; }
+    if (packet_size == -1) { throw_errno(env, "recvmsg(MSG_PEEK)"); return NULL; }
 
     memset(&msg, 0, sizeof(msg));
     memset(&control, 0, sizeof(control));
-    iov.iov_base = payload;
-    iov.iov_len = MCPFD_MAX_PACKET;
-    msg.msg_iov = &iov;
-    msg.msg_iovlen = 1;
     msg.msg_control = control.bytes;
     msg.msg_controllen = sizeof(control.bytes);
-    n = recvmsg(control_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
-    if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        free(payload);
-        napi_get_null(env, &result);
-        return result;
-    }
-    if (n <= 0 || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
-        close_received_rights(&msg);
-        free(payload);
-        if (n == -1) {
-            throw_errno(env, "recvmsg");
-            return NULL;
-        }
-        napi_get_null(env, &result);
-        return result;
+    if ((size_t) packet_size > MAX_PACKET) {
+        iov.iov_base = discard;
+        iov.iov_len = sizeof(discard);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        (void) recvmsg(socket_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC | MSG_TRUNC);
+        close_rights(&msg);
+        napi_throw_range_error(env, NULL, "control packet exceeds 64 KiB");
+        return NULL;
     }
 
-    for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) continue;
-        count = (int) ((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+    if (napi_create_buffer(env, (size_t) packet_size, (void **) &iov.iov_base, &buffer) != napi_ok) {
+        napi_throw_error(env, NULL, "could not allocate control packet buffer");
+        return NULL;
+    }
+    iov.iov_len = (size_t) packet_size;
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    n = recvmsg(socket_fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        napi_get_null(env, &result);
+        return result;
+    }
+    if (n <= 0 || n != packet_size || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+        close_rights(&msg);
+        if (n == -1) { throw_errno(env, "recvmsg"); return NULL; }
+        napi_throw_error(env, NULL, "truncated or changed SOCK_SEQPACKET message");
+        return NULL;
+    }
+
+    for (cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        size_t count, i;
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS
+            || cmsg->cmsg_len < CMSG_LEN(0)) continue;
+        count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         for (i = 0; i < count; i++) {
             int candidate;
-            memcpy(&candidate, (char *) CMSG_DATA(cmsg) + (size_t) i * sizeof(int), sizeof(int));
-            if (received_fd == -1) received_fd = candidate;
+            memcpy(&candidate, (char *) CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+            rights_count++;
+            if (received_fd < 0) received_fd = candidate;
             else close(candidate);
         }
     }
-    if (received_fd == -1) {
-        free(payload);
-        napi_throw_error(env, NULL, "SCM_RIGHTS packet did not contain a file descriptor");
+    if (rights_count != 1 || received_fd < 0) {
+        if (received_fd >= 0) close(received_fd);
+        napi_throw_error(env, NULL, "SCM_RIGHTS packet must contain exactly one descriptor");
         return NULL;
     }
-
-    if (napi_create_object(env, &result) != napi_ok
-        || napi_create_buffer_copy(env, (size_t) n, payload, NULL, &buffer) != napi_ok) {
-        free(payload);
+    if (napi_create_object(env, &result) != napi_ok) {
         close(received_fd);
-        napi_throw_error(env, NULL, "could not allocate Node.js packet object");
+        napi_throw_error(env, NULL, "could not allocate packet object");
         return NULL;
     }
-    free(payload);
     napi_create_int32(env, received_fd, &fd_value);
     napi_set_named_property(env, result, "payload", buffer);
     napi_set_named_property(env, result, "fd", fd_value);
@@ -207,44 +264,25 @@ static napi_value js_recv(napi_env env, napi_callback_info info)
 static void wait_execute(napi_env env, void *data)
 {
     wait_job_t *job = data;
-    int epfd, i, rc;
-    struct epoll_event event, ready;
+    struct epoll_event event;
+    int rc;
     (void) env;
-
     job->ready_fd = -1;
-    epfd = epoll_create1(EPOLL_CLOEXEC);
-    if (epfd == -1) {
-        job->error_no = errno;
-        return;
-    }
-    memset(&event, 0, sizeof(event));
-    event.events = EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR;
-    for (i = 0; i < (int) job->count; i++) {
-        event.data.fd = job->fds[i];
-        if (epoll_ctl(epfd, EPOLL_CTL_ADD, job->fds[i], &event) == -1) {
-            if (errno == EEXIST) continue;
-            job->error_no = errno;
-            close(epfd);
-            return;
-        }
-    }
-    do {
-        rc = epoll_wait(epfd, &ready, 1, job->timeout_ms);
-    } while (rc == -1 && errno == EINTR);
+    do { rc = epoll_wait(epoll_fd, &event, 1, job->timeout_ms); }
+    while (rc == -1 && errno == EINTR);
     if (rc == -1) job->error_no = errno;
-    else if (rc > 0) job->ready_fd = ready.data.fd;
-    close(epfd);
+    else if (rc > 0) job->ready_fd = event.data.fd;
 }
 
 static void wait_complete(napi_env env, napi_status status, void *data)
 {
     wait_job_t *job = data;
     napi_value value;
-    if (status != napi_ok || job->error_no != 0) {
+    if (status != napi_ok || job->error_no) {
         napi_value message;
         char text[256];
         snprintf(text, sizeof(text), "epoll_wait: %s",
-                 strerror(job->error_no != 0 ? job->error_no : ECANCELED));
+                 strerror(job->error_no ? job->error_no : ECANCELED));
         napi_create_string_utf8(env, text, NAPI_AUTO_LENGTH, &message);
         napi_reject_deferred(env, job->deferred, message);
     } else {
@@ -252,63 +290,44 @@ static void wait_complete(napi_env env, napi_status status, void *data)
         napi_resolve_deferred(env, job->deferred, value);
     }
     napi_delete_async_work(env, job->work);
-    free(job->fds);
     free(job);
 }
 
 static napi_value js_wait_readable(napi_env env, napi_callback_info info)
 {
-    size_t argc = 2, i, count;
-    napi_value argv[2], promise, name, length_value, element;
+    size_t argc = 2, i;
     uint32_t length;
+    napi_value argv[2], promise, name, element;
+    int fds[MAX_FDS];
     wait_job_t *job;
 
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
-    if (argc != 2 || napi_get_array_length(env, argv[0], &length) != napi_ok || length == 0) {
-        napi_throw_type_error(env, NULL, "waitReadable(fds, timeoutMs): fds must be a non-empty array");
-        return NULL;
-    }
-    job = calloc(1, sizeof(*job));
-    if (job == NULL) {
-        napi_throw_error(env, NULL, "out of memory");
-        return NULL;
-    }
-    job->env = env;
-    job->count = length;
-    job->fds = calloc(length, sizeof(int));
-    job->timeout_ms = -1;
-    if (job->fds == NULL) {
-        free(job);
-        napi_throw_error(env, NULL, "out of memory");
+    if (argc != 2 || napi_get_array_length(env, argv[0], &length) != napi_ok
+        || length == 0 || length > MAX_FDS) {
+        napi_throw_type_error(env, NULL, "waitReadable(fds, timeoutMs): expected 1..256 descriptors");
         return NULL;
     }
     for (i = 0; i < length; i++) {
-        napi_get_element(env, argv[0], (uint32_t) i, &element);
-        if (napi_get_value_int32(env, element, &job->fds[i]) != napi_ok || job->fds[i] < 0) {
-            free(job->fds);
-            free(job);
+        if (napi_get_element(env, argv[0], (uint32_t) i, &element) != napi_ok
+            || napi_get_value_int32(env, element, &fds[i]) != napi_ok || fds[i] < 0) {
             napi_throw_type_error(env, NULL, "fds must contain non-negative integers");
             return NULL;
         }
     }
-    if (napi_get_value_int32(env, argv[1], &job->timeout_ms) != napi_ok) {
-        job->timeout_ms = -1;
-    }
+    if (update_epoll(fds, length) == -1) { throw_errno(env, "epoll_ctl"); return NULL; }
 
-    napi_create_promise(env, &job->deferred, &promise);
-    napi_create_string_utf8(env, "mcp-fd-epoll-wait", NAPI_AUTO_LENGTH, &name);
-    if (napi_create_async_work(env, NULL, name, wait_execute, wait_complete, job, &job->work) != napi_ok) {
-        free(job->fds);
-        free(job);
-        napi_throw_error(env, NULL, "could not create epoll wait work");
-        return NULL;
+    job = calloc(1, sizeof(*job));
+    if (!job) { napi_throw_error(env, NULL, "out of memory"); return NULL; }
+    job->timeout_ms = -1;
+    (void) napi_get_value_int32(env, argv[1], &job->timeout_ms);
+    if (napi_create_promise(env, &job->deferred, &promise) != napi_ok
+        || napi_create_string_utf8(env, "mcp-fd-epoll-wait", NAPI_AUTO_LENGTH, &name) != napi_ok
+        || napi_create_async_work(env, NULL, name, wait_execute, wait_complete, job, &job->work) != napi_ok) {
+        free(job); napi_throw_error(env, NULL, "could not create epoll wait"); return NULL;
     }
     if (napi_queue_async_work(env, job->work) != napi_ok) {
         napi_delete_async_work(env, job->work);
-        free(job->fds);
-        free(job);
-        napi_throw_error(env, NULL, "could not queue epoll wait");
-        return NULL;
+        free(job); napi_throw_error(env, NULL, "could not queue epoll wait"); return NULL;
     }
     return promise;
 }
@@ -316,8 +335,8 @@ static napi_value js_wait_readable(napi_env env, napi_callback_info info)
 static napi_value init(napi_env env, napi_value exports)
 {
     napi_value fn;
-#define EXPORT_FN(name, function) do { \
-    napi_create_function(env, name, NAPI_AUTO_LENGTH, function, NULL, &fn); \
+#define EXPORT_FN(name, callback) do { \
+    napi_create_function(env, name, NAPI_AUTO_LENGTH, callback, NULL, &fn); \
     napi_set_named_property(env, exports, name, fn); \
 } while (0)
     EXPORT_FN("listen", js_listen);
@@ -325,6 +344,7 @@ static napi_value init(napi_env env, napi_value exports)
     EXPORT_FN("recv", js_recv);
     EXPORT_FN("waitReadable", js_wait_readable);
 #undef EXPORT_FN
+    (void) napi_add_env_cleanup_hook(env, cleanup_epoll, NULL);
     return exports;
 }
 

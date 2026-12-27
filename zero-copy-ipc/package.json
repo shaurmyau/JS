@@ -1,13 +1,14 @@
 {
   "name": "zero-copy-memfd-multireader-ipc",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "memfd/mmap shared ring with eventfd, epoll, timerfd and independent Node.js readers",
+  "description": "Small memfd/mmap multi-reader IPC using eventfd, epoll and timerfd",
   "scripts": {
     "build": "make -C native",
     "demo": "node src/demo.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:stress": "python3 tests/ipc-stress.py"
   },
   "engines": { "node": ">=22.5" }
 }

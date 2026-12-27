@@ -18,7 +18,7 @@ export class FrameDecoder {
       const length = this.pending.readUInt32BE(0);
       if (length > MAX_FRAME) throw new Error(`native reader emitted oversized frame: ${length}`);
       if (this.pending.length < 4 + length) return;
-      const payload = Buffer.from(this.pending.subarray(4, 4 + length));
+      const payload = this.pending.subarray(4, 4 + length);
       this.pending = this.pending.subarray(4 + length);
       this.onFrame(payload);
     }
@@ -34,7 +34,10 @@ export function startNativeReader(role, onFrame) {
   const decoder = new FrameDecoder(onFrame);
   child.stdout.on('data', chunk => {
     try { decoder.push(chunk); }
-    catch (error) { console.error(`[${role}] ${error.message}`); child.kill('SIGTERM'); }
+    catch (error) {
+      console.error(`[${role}] ${error.message}`);
+      child.kill('SIGTERM');
+    }
   });
   child.once('error', error => console.error(`[${role}] native reader: ${error.message}`));
   child.once('exit', code => {

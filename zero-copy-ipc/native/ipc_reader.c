@@ -211,6 +211,9 @@ int main(int argc, char **argv)
         if (epoll_ctl(epfd, EPOLL_CTL_ADD, event_fd, &event) == -1) goto done;
         event.data.fd = timerfd;
         if (epoll_ctl(epfd, EPOLL_CTL_ADD, timerfd, &event) == -1) goto done;
+        event.events = EPOLLRDHUP | EPOLLHUP | EPOLLERR;
+        event.data.fd = control_fd;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, control_fd, &event) == -1) goto done;
     }
 
     fprintf(stderr, "[ipc-reader:%s] READY slot=%u\n", role, welcome.reader_slot);
@@ -229,6 +232,12 @@ int main(int argc, char **argv)
                 (void) read(timerfd, &expirations, sizeof(expirations));
                 /* Timerfd is a recovery tick if an eventfd notification was coalesced/lost. */
                 if (drain_records(shared, welcome.reader_slot) == -1) { rc = 1; stopping = 1; break; }
+            } else if (events[i].data.fd == control_fd
+                       && (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR))) {
+                /* Writer is shutting down: consume the final published range before exit. */
+                if (drain_records(shared, welcome.reader_slot) == -1) rc = 1;
+                stopping = 1;
+                break;
             }
         }
     }
