@@ -509,6 +509,17 @@ ngx_http_mcp_fd_handler(ngx_http_request_t *r)
      */
     r->keepalive = 0;
     r->lingering_close = 0;
-    ngx_http_finalize_request(r, NGX_HTTP_CLOSE);
+    r->reading_body = 0;
+    r->discard_body = 0;
+    r->header_in->pos = r->header_in->last;
+    r->connection->read->ready = 0;
+    r->connection->pipeline = 0;
+
+    /*
+     * NGX_DONE finalizes the HTTP request without NGX_HTTP_CLOSE's timed-out
+     * termination path. With body/lingering state cleared, Nginx closes only
+     * its own descriptor; the SCM_RIGHTS duplicate remains usable by Node.
+     */
+    ngx_http_finalize_request(r, NGX_DONE);
     return NGX_DONE;
 }
