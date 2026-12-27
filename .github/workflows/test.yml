@@ -1,0 +1,33 @@
+name: Linux tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build native components
+        run: |
+          NODE_ROOT="$(dirname "$(dirname "$(readlink -f "$(command -v node)")")")"
+          NODE_INCLUDE="$NODE_ROOT/include/node" npm run build:nginx-node-addon
+          npm run build:ipc
+      - name: Unit tests
+        run: npm test
+      - name: SCM_RIGHTS A/B integration test
+        run: npm run test:handoff
+      - name: Multi-reader IPC integration demo
+        run: |
+          npm run demo:ipc
+          test "$(wc -l < zero-copy-ipc/data/log.txt)" -eq 20
+          test "$(wc -l < zero-copy-ipc/data/net-events.ndjson)" -eq 20
+          python3 - <<'PY'
+          import sqlite3
+          db = sqlite3.connect('zero-copy-ipc/data/events.sqlite')
+          assert db.execute('select count(*) from events').fetchone()[0] == 20
+          PY

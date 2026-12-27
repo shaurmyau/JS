@@ -1,0 +1,17 @@
+{
+  "name": "nginx-node-mcp-fd-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Nginx SCM_RIGHTS gateway with Node.js MCP HTTP handlers (A and B)",
+  "scripts": {
+    "build:addon": "bash scripts/build-addon.sh",
+    "build:nginx": "bash scripts/build-nginx-module.sh",
+    "start": "node src/main.js",
+    "test": "node --test",
+    "test:handoff": "python3 tests/handoff-smoke.py"
+  },
+  "engines": {
+    "node": ">=22.16"
+  }
+}
