@@ -14,7 +14,7 @@
 typedef struct {
     _Atomic uint32_t active;
     uint32_t reader_id;
-    _Atomic uint64_t read_sequence; /* next sequence this reader has not copied */
+    _Atomic uint64_t read_sequence; /* next sequence not fully consumed by this reader */
     _Atomic uint64_t delivered;
     _Atomic uint64_t skipped;
     char role[IPC_ROLE_LENGTH];

@@ -1,6 +1,6 @@
 # Zero-copy multi-reader IPC
 
-A Linux-only, independent-process publish/subscribe demo built around a `memfd`-backed shared-memory ring. The writer copies each payload once into shared memory. Three separate reader processes consume the same record; each reader copies it into its own private buffer before advancing its cursor, then its Node.js sink writes to a log, SQLite or a UDP collector.
+A Linux-only, independent-process publish/subscribe demo built around a `memfd`-backed shared-memory ring. The writer publishes each JSON payload once. Three reader processes map the same pages, structurally parse each JSON record directly from its shared-memory slot, then forward valid payload views with `writev()` to Node.js sinks for log, SQLite or UDP.
 
 ```text
                   writer
@@ -9,8 +9,7 @@ A Linux-only, independent-process publish/subscribe demo built around a `memfd`-
            SCM_RIGHTS  SCM_RIGHTS  SCM_RIGHTS
              /          |           \
         reader-log  reader-db   reader-net
-        private     private     private
-        buffer      buffer      buffer
+        mmap view   mmap view   mmap view
           |            |           |
         log.txt     SQLite       UDP collector
 ```

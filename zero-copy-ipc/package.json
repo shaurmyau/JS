@@ -7,7 +7,8 @@
   "scripts": {
     "build": "make -C native",
     "demo": "node src/demo.js",
-    "test": "node --test",
+    "test": "node --test && npm run test:json",
+    "test:json": "make -C native test-json",
     "test:stress": "python3 tests/ipc-stress.py"
   },
   "engines": { "node": ">=22.5" }
