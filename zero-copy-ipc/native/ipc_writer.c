@@ -298,6 +298,19 @@ int main(int argc, char **argv)
     shared->version = IPC_VERSION;
     shared->ring_capacity = IPC_RING_CAPACITY;
     shared->max_payload = IPC_MAX_PAYLOAD;
+    atomic_init(&shared->write_sequence, 0);
+    atomic_init(&shared->dropped, 0);
+    atomic_init(&shared->published, 0);
+    atomic_init(&shared->active_readers, 0);
+    for (i = 0; i < IPC_MAX_READERS; i++) {
+        atomic_init(&shared->readers[i].active, 0);
+        atomic_init(&shared->readers[i].read_sequence, 1);
+        atomic_init(&shared->readers[i].delivered, 0);
+        atomic_init(&shared->readers[i].skipped, 0);
+    }
+    for (i = 0; i < IPC_RING_CAPACITY; i++) {
+        atomic_init(&shared->ring[i].sequence, 0);
+    }
     if (!atomic_is_lock_free(&shared->write_sequence)
         || !atomic_is_lock_free(&shared->readers[0].read_sequence)) {
         fprintf(stderr, "[ipc-writer] this CPU does not provide lock-free 64-bit shared atomics\n");

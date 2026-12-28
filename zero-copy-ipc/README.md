@@ -60,7 +60,7 @@ The writer owns publication. It writes the payload and metadata into a slot befo
 
 ### Slow readers and bounded memory
 
-A slot is not overwritten while any active reader has not advanced past it. When the ring is full, the writer drops the incoming record and increments a counter instead of blocking or overwriting data that a reader may still be copying. This gives bounded memory and predictable writer latency. It is an at-most-once, best-effort fan-out: drops are visible in writer statistics, not silently hidden. A reader reconnect/restart is a new subscription and does not replay old records.
+A slot is not overwritten while any active reader has not advanced past it. When the ring is full, the writer drops the incoming record and increments a counter instead of blocking or overwriting data that a reader may still be copying. This gives bounded memory and predictable writer latency. It is an at-most-once, best-effort fan-out: drops are visible in writer statistics, not silently hidden. A reader reconnect/restart is a new subscription and starts at `write_sequence + 1`; it does not replay old records. The Unix control connection is also watched by the reader's epoll loop: on writer shutdown the reader drains the final published range, then exits.
 
 Each reader has a distinct eventfd because reading a shared eventfd consumes its counter and can leave other waiters asleep. The periodic timerfd tick is a recovery path if a notification is coalesced or an eventfd write is temporarily unavailable; correctness is based on the shared sequence/cursor state, not on eventfd counts.
 
@@ -72,4 +72,13 @@ For production use, add authentication/authorization for the Unix socket, explic
 
 ## Tests
 
-`npm test` covers the Node-side reader framing and process behavior. `npm run demo` is the integration check: all three readers should register and each sink should receive the 20 emitted events. Inspect `data/` after running it.
+```bash
+npm run build
+npm test
+npm run demo
+npm run test:stress
+```
+
+- `npm test` checks the JavaScript pipe-frame decoder.
+- `npm run demo` waits for all three readers to register, sends 20 records and verifies that the log, SQLite and UDP sinks have flushed all 20.
+- `npm run test:stress` intentionally stops consuming one reader's output pipe, confirms ring overflow increments `dropped`, kills that reader, reconnects another reader and verifies that only a new marker (not the old backlog) is delivered.

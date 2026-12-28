@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { decodeEnvelope, MODE_A, MODE_B } from './protocol.js';
 import { FdReceiver, ensureSocketDirectory } from './receiver.js';
 import { createVariantAServer, handoffToHttpParser } from './variant-a.js';
@@ -16,19 +15,12 @@ const trackSocket = socket => {
 };
 
 const receiver = new FdReceiver(socketPath, async (fd, packet) => {
-  let envelope;
-  try {
-    envelope = decodeEnvelope(packet);
-  } catch (error) {
-    fs.closeSync(fd);
-    throw error;
-  }
+  const envelope = decodeEnvelope(packet);
   if (envelope.mode === MODE_A) {
     trackSocket(handoffToHttpParser(httpParser, fd, envelope.headerBlock, envelope.leftover, envelope.routeId));
   } else if (envelope.mode === MODE_B) {
     await handleVariantB(fd, envelope.headerBlock, envelope.leftover, envelope.routeId, trackSocket);
   } else {
-    fs.closeSync(fd);
     throw new Error(`unknown transfer mode ${envelope.mode}`);
   }
 });

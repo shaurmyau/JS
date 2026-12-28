@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end SCM_RIGHTS smoke test for Node variants A and B (no Nginx required)."""
+"""Exercise the Node receiver with multiple queued SCM_RIGHTS TCP descriptors."""
 
 from __future__ import annotations
 
@@ -40,9 +40,7 @@ def make_request(body: bytes, chunked: bool) -> tuple[bytes, bytes]:
         b"Mcp-Param-Region: eu-west\r\n"
     )
     if chunked:
-        wire_body = (
-            f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n\r\n"
-        )
+        wire_body = f"{len(body):X}\r\n".encode() + body + b"\r\n0\r\n\r\n"
         headers = common + b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
     else:
         wire_body = body
@@ -50,23 +48,20 @@ def make_request(body: bytes, chunked: bool) -> tuple[bytes, bytes]:
     return headers, wire_body
 
 
-def run_mode(mode: int, uds_path: Path) -> None:
-    body = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": mode,
-            "method": "tools/call",
-            "params": {
-                "name": "echo",
-                "arguments": {"text": f"handoff-{mode}", "region": "eu-west"},
-                "_meta": {
-                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                    "io.modelcontextprotocol/clientCapabilities": {},
-                },
+def prepare_connection(mode: int, sequence: int):
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "id": mode * 10 + sequence,
+        "method": "tools/call",
+        "params": {
+            "name": "echo",
+            "arguments": {"text": f"handoff-{mode}-{sequence}", "region": "eu-west"},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
             },
         },
-        separators=(",", ":"),
-    ).encode()
+    }, separators=(",", ":")).encode()
     headers, wire_body = make_request(body, chunked=(mode == 2))
 
     listener = socket.socket()
@@ -78,43 +73,50 @@ def run_mode(mode: int, uds_path: Path) -> None:
     accepted, _ = listener.accept()
     accepted.settimeout(5)
 
-    # Simulate the Nginx connection parser having consumed all headers and a
-    # small prefix of body bytes before it passes the TCP socket descriptor.
     client.sendall(headers)
     received = bytearray()
     while len(received) < len(headers):
         received.extend(accepted.recv(len(headers) - len(received)))
-
     split = min(17, len(wire_body))
     client.sendall(wire_body[:split])
     leftover = bytearray()
     while len(leftover) < split:
         leftover.extend(accepted.recv(split - len(leftover)))
+    return client, accepted, listener, headers, wire_body, bytes(leftover), split
 
+
+def run_mode(mode: int, uds_path: Path) -> None:
     control = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     control.connect(str(uds_path))
-    frame = struct.pack(">IHHIII", MAGIC, 1, mode, len(headers), len(leftover), 1)
-    control.sendmsg(
-        [frame + headers + leftover],
-        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [accepted.fileno()]))],
-    )
-    client.sendall(wire_body[split:])
+    connections = [prepare_connection(mode, sequence) for sequence in (1, 2)]
 
-    response = bytearray()
-    while True:
-        part = client.recv(65536)
-        if not part:
-            break
-        response.extend(part)
-    text = bytes(response).decode("latin1")
-    assert "200 OK" in text, f"mode {mode} returned unexpected response: {text}"
-    assert f"handoff-{mode} (region=eu-west, enabled=false)" in text, text
-    print(f"variant {'A' if mode == 1 else 'B'}: PASS ({len(response)} response bytes)")
+    # Queue two descriptor-bearing records on one persistent Unix channel.
+    for client, accepted, listener, headers, wire_body, leftover, split in connections:
+        frame = struct.pack(">IHHIII", MAGIC, 1, mode, len(headers), len(leftover), 1)
+        sent = control.sendmsg(
+            [frame + headers + leftover],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [accepted.fileno()]))],
+        )
+        assert sent == len(frame) + len(headers) + len(leftover)
+    for client, accepted, listener, headers, wire_body, leftover, split in connections:
+        client.sendall(wire_body[split:])
+
+    for sequence, (client, accepted, listener, headers, wire_body, leftover, split) in enumerate(connections, start=1):
+        response = bytearray()
+        while True:
+            part = client.recv(65536)
+            if not part:
+                break
+            response.extend(part)
+        text = bytes(response).decode("latin1")
+        assert "200 OK" in text, f"mode {mode}/{sequence} returned unexpected response: {text}"
+        assert f"handoff-{mode}-{sequence} (region=eu-west, enabled=false)" in text, text
+        accepted.close()
+        listener.close()
+        client.close()
 
     control.close()
-    accepted.close()
-    listener.close()
-    client.close()
+    print(f"variant {'A' if mode == 1 else 'B'}: PASS (two TCP descriptors on one Unix channel)")
 
 
 def main() -> int:
@@ -123,12 +125,8 @@ def main() -> int:
         env = os.environ.copy()
         env["MCP_FD_SOCKET"] = str(uds_path)
         process = subprocess.Popen(
-            ["node", "src/main.js"],
-            cwd=ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            ["node", "src/main.js"], cwd=ROOT, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         try:
             wait_for_socket(uds_path, process)

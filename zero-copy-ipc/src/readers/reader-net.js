@@ -18,6 +18,7 @@ child = startNativeReader('net', payload => {
     if (inFlight <= LOW_WATER) child.stdout.resume();
   });
 });
+child.once('exit', () => socket.close());
 function stop() {
   child.kill('SIGTERM');
   socket.close();

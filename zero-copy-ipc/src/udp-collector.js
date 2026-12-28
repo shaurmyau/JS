@@ -9,6 +9,7 @@ fs.mkdirSync(path.dirname(output), { recursive: true });
 const stream = fs.createWriteStream(output, { flags: 'a' });
 const socket = dgram.createSocket('udp4');
 socket.on('message', message => stream.write(`${message.toString('utf8')}\n`));
+socket.on('listening', () => console.error('[UDP_COLLECTOR_READY]'));
 socket.bind(Number.parseInt(process.env.IPC_UDP_PORT ?? '19090', 10), '127.0.0.1');
 process.once('SIGINT', () => { socket.close(); stream.end(); });
 process.once('SIGTERM', () => { socket.close(); stream.end(); });

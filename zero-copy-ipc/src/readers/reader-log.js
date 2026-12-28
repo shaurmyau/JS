@@ -14,6 +14,7 @@ const child = startNativeReader('log', payload => {
   if (!stream.write(line)) child.stdout.pause();
 });
 stream.on('drain', () => child.stdout.resume());
+child.once('exit', () => stream.end());
 function stop() {
   child.kill('SIGTERM');
   stream.end();
