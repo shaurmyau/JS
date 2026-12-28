@@ -1,27 +1,49 @@
 import dgram from 'node:dgram';
-import { startNativeReader } from '../reader-process.js';
+import { DirectReader } from '../direct-reader.js';
 
 const host = process.env.IPC_UDP_HOST ?? '127.0.0.1';
 const port = Number.parseInt(process.env.IPC_UDP_PORT ?? '19090', 10);
 const socket = dgram.createSocket('udp4');
-let inFlight = 0;
-let child;
-const HIGH_WATER = 256;
-const LOW_WATER = 96;
+const reader = new DirectReader('net');
+let stopping = false;
+let socketBound = false;
 
-child = startNativeReader('net', payload => {
-  inFlight++;
-  if (inFlight >= HIGH_WATER) child.stdout.pause();
-  socket.send(payload, port, host, error => {
-    inFlight--;
-    if (error) console.error(`[reader-net] ${error.message}`);
-    if (inFlight <= LOW_WATER) child.stdout.resume();
+function send(payload) {
+  return new Promise((resolve, reject) => {
+    socket.send(payload, port, host, error => error ? reject(error) : resolve());
   });
-});
-child.once('exit', () => socket.close());
+}
+
+async function run() {
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once('error', reject);
+      socket.bind(0, () => { socketBound = true; resolve(); });
+    });
+    console.error('[ipc-reader:net] READY (direct mmap)');
+    while (!stopping) {
+      const record = await reader.next();
+      if (record === null) break;
+      try {
+        // Keep the mapped slot pinned until libuv has completed the UDP send.
+        await send(record.payload);
+      } finally {
+        reader.release(record);
+      }
+    }
+  } catch (error) {
+    console.error(`[reader-net] ${error.stack ?? error}`);
+    process.exitCode = 1;
+  } finally {
+    reader.close();
+    if (socketBound) socket.close();
+  }
+}
+
 function stop() {
-  child.kill('SIGTERM');
-  socket.close();
+  stopping = true;
+  reader.close();
 }
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
+await run();

@@ -1,87 +1,84 @@
 # Zero-copy multi-reader IPC
 
-A Linux-only, independent-process publish/subscribe demo built around a `memfd`-backed shared-memory ring. The writer publishes each JSON payload once. Three reader processes map the same pages, structurally parse each JSON record directly from its shared-memory slot, then forward valid payload views with `writev()` to Node.js sinks for log, SQLite or UDP.
+A Linux-only publish/subscribe demo built around a `memfd`-backed shared-memory ring. The Writer publishes each JSON payload once. Each independent Node.js Reader receives the `memfd` and its own `eventfd` with Unix `SCM_RIGHTS`, maps the same pages with `mmap()`, and exposes the record as an external Node.js `Buffer` that points directly into the ring slot.
+
+The Reader payload path contains **no Pipe, stdout framing, intermediate C payload buffer, or per-record copy between the shared mapping and JavaScript**. The C Node-API addon handles descriptor transfer, memory mapping, waiting, in-place JSON validation and lease/cursor management.
 
 ```text
-                  writer
-      memfd: metadata + ring + reader cursors
-                 /   |   \
-           SCM_RIGHTS  SCM_RIGHTS  SCM_RIGHTS
-             /          |           \
-        reader-log  reader-db   reader-net
-        mmap view   mmap view   mmap view
-          |            |           |
-        log.txt     SQLite       UDP collector
+                           Writer (C)
+                               |
+                     one write into memfd ring
+                               |
+                        Shared Memory
+                    (memfd + mmap-backed ring)
+                        /      |      \
+                   SCM_RIGHTS SCM_RIGHTS SCM_RIGHTS
+                      /         |         \
+               Node Reader Node Reader Node Reader
+                 (N-API)     (N-API)     (N-API)
+                   |           |           |
+            external Buffer external Buffer external Buffer
+             mmap view        mmap view      mmap view
+                   |           |           |
+                  Log        SQLite         UDP
 ```
 
-## Requirements (Ubuntu)
+## Borrowed Buffer lifetime
 
-- Linux kernel with `memfd_create`, `eventfd`, `timerfd`, `epoll` and Unix `SCM_RIGHTS`.
+`record.payload` is a borrowed view, not an owned copy. A Reader holds at most one record at a time. JavaScript must call `reader.release(record)` only after the sink has finished using the Buffer. Release advances that Reader's shared cursor; until then the Writer cannot reuse the slot. A GC finalizer is only a safety fallback. Do not retain or mutate a payload after releasing its record.
+
+The log sink waits for its file-stream callback, the UDP sink waits for the datagram callback, and the SQLite sink converts the borrowed bytes to its TEXT value synchronously before releasing. The SQLite string conversion and the eventual kernel/file/network I/O are separate copy boundaries.
+
+## Requirements
+
+- Linux with `memfd_create`, `eventfd`, `epoll` and Unix `SCM_RIGHTS`.
 - GCC or Clang with C11 atomics and `make`.
-- Node.js 22.5+ (Node 22.16+ recommended; the SQLite sink uses the built-in `node:sqlite`).
+- Node.js 22.16+ (the SQLite sink uses the built-in `node:sqlite` API).
+- Node-API headers matching the active Node.js binary (on Ubuntu, install `libnode-dev`).
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential make
-```
-
-There are no third-party npm dependencies.
-
-## Build and run
-
-```bash
+sudo apt install -y build-essential make libnode-dev
 cd zero-copy-ipc
 npm run build
 npm test
+npm run test:stress
 npm run demo
 ```
 
-The demo starts one writer process and three independent reader processes, submits 20 small JSON-line events and waits for each sink to flush. Output is written under `data/`:
+There are no third-party npm runtime dependencies.
 
-- `data/log.txt` — append-only log reader.
-- `data/events.sqlite` — SQLite reader using WAL and `synchronous=NORMAL`.
-- `data/net-events.ndjson` — output of the local UDP collector.
+## Shared-memory layout
 
-The demo uses loopback UDP by default. Change `IPC_UDP_HOST`, `IPC_UDP_PORT`, `IPC_LOG`, `IPC_DB` or the demo variables to redirect outputs.
-
-## Shared-memory layout and synchronization
-
-The compact native implementation uses a fixed-size layout (`native/ipc_shared.h`):
+The fixed-size layout is defined in `native/ipc_shared.h`:
 
 - one `memfd` containing the header, reader table and ring slots;
-- a bounded ring with 256 slots and payloads up to 2048 bytes;
-- up to 16 reader slots, each with its own monotonically increasing cursor and `eventfd`;
-- 64-bit lock-free atomics for the write sequence, reader cursors and drop counter;
-- one eventfd per reader, passed alongside the shared memfd using `SCM_RIGHTS`;
-- one `epoll` loop per native process, with `timerfd` used for periodic statistics/recovery instead of a polling sleep.
+- 256 ring slots with payloads up to 2048 bytes;
+- up to 16 independent Reader cursors, each with its own `eventfd`;
+- lock-free 64-bit atomics for publication sequence, reader cursors and drop counters.
 
-The writer owns publication. It writes the payload and metadata into a slot before release-publishing the sequence number. Readers acquire-load the sequence and validate JSON directly through the mapped slot pointer using a bounded, allocation-free parser. The parser walks the original bytes and does not create a payload copy. Valid records are forwarded with writev() from the mapped slot; the reader advances its cursor only after the complete frame has been accepted by its output pipe. Invalid JSON is counted as skipped.
+The Writer writes payload and metadata before release-publishing the slot sequence. Each Node.js Reader receives the shared-memory descriptor and its event descriptor, maps the same pages, then acquire-loads the sequence. The allocation-free JSON validator walks the original bytes in place. The addon creates an external Node.js Buffer whose data pointer is `record->payload` inside the mapping.
 
-### Slow readers and bounded memory
+## Backpressure and shutdown
 
-A slot is not overwritten while any active reader has not advanced past it. The cursor protects the entire direct-read lifetime: a reader does not release a slot until JSON parsing and the complete writev() transfer finish. When the ring is full, the writer drops the incoming record and increments a counter instead of blocking or overwriting data still in use. This gives bounded memory and predictable writer latency. It is an at-most-once, best-effort fan-out: drops are visible in writer statistics, not silently hidden. A reader reconnect/restart is a new subscription and starts at `write_sequence + 1`; it does not replay old records. The Unix control connection is also watched by the reader's epoll loop: on writer shutdown the reader drains the final published range, then exits.
+A slot stays pinned until JavaScript releases its borrowed Buffer. The Writer checks every active Reader cursor before reusing a slot. If a slow Reader pins the bounded ring, the Writer drops new records and increments `dropped` rather than overwriting memory still referenced by a Buffer.
 
-Each reader has a distinct eventfd because reading a shared eventfd consumes its counter and can leave other waiters asleep. The periodic timerfd tick is a recovery path if a notification is coalesced or an eventfd write is temporarily unavailable; correctness is based on the shared sequence/cursor state, not on eventfd counts.
+A new subscription starts at `write_sequence + 1`; old records are not replayed. A Reader control-socket hangup lets the Writer reclaim that Reader slot. When the Writer closes its control connection, the addon drains the final published range and then resolves `next()` with `null`.
 
-## Tuning
+## Components
 
-The default limits are intentionally small for the assignment and reduce cache footprint. Adjust `IPC_RING_CAPACITY`, `IPC_MAX_PAYLOAD` and `IPC_MAX_READERS` in `native/ipc_shared.h`, then rebuild. The current slot selection uses modulo, so a power-of-two capacity is not required; keeping it at 256 makes it easy to switch to a bit-mask index if profiling justifies that change. Do not remove the lock-free atomic checks or the release/acquire ordering unless replacing them with an equally rigorous cross-process synchronization scheme.
+| File | Responsibility |
+|---|---|
+| `native/ipc_writer.c` | Creates the memfd ring, publishes records, manages Reader slots and sends descriptors. |
+| `native/ipc_shared.h` | Shared ring layout, protocol structures and constants. |
+| `native/json_view.h` | Allocation-free JSON validation over a byte view. |
+| `native/ipc_reader_addon.c` | Node-API entry point; composes the internal native implementation. |
+| `native/ipc_reader_addon/*.inc` | Descriptor/mmap lifecycle, async read loop and N-API Buffer/lease bindings. |
+| `src/direct-reader.js` | JS wrapper for `next()`, borrowed Buffer and explicit `release()`. |
+| `src/readers/reader-*.js` | Independent log, SQLite and UDP sinks. |
+| `tests/direct-addon-smoke.js` | Proves the JavaScript Buffer and Writer see the same mapped bytes. |
+| `tests/ipc-direct-stress.js` | Tests pinned-slot backpressure, Reader reclamation and reconnect behavior. |
 
-For production use, add authentication/authorization for the Unix socket, explicit subscriber lifecycle/lease recovery, metrics export, a durable overflow strategy, and a protocol version negotiation. This sample intentionally favors compactness and deterministic local behavior over general-purpose broker features.
+## Copying boundary
 
-### Copying boundary
-
-The reader no longer copies each payload into a private C buffer. JSON is structurally validated from the shared mapping, and writev() references that same mapping when forwarding the record. The kernel still copies bytes into the pipe buffer, and Node.js receives its own stream buffers; this is a zero-copy read/parse from shared memory, not an end-to-end zero-copy pipeline.
-
-## Tests
-
-```bash
-npm run build
-npm test
-npm run demo
-npm run test:stress
-```
-
-- `npm test` checks the JavaScript pipe-frame decoder and the native in-place JSON parser.
-- `npm run demo` waits for all three readers to register, sends 20 records and verifies that the log, SQLite and UDP sinks have flushed all 20.
-- `npm run test:stress` intentionally stops consuming one reader's output pipe, confirms ring overflow increments `dropped`, kills that reader, reconnects another reader and verifies that only a new marker (not the old backlog) is delivered.
+The Writer copies each input payload once into the shared ring. From that point, every Reader maps the same memfd pages; the native addon validates JSON in place and returns a borrowed Buffer pointing to those bytes. There is no Reader-to-JavaScript Pipe and no intermediate payload copy. Ordinary file, SQLite and UDP I/O can still copy data inside Node.js or the kernel: this is direct zero-copy handoff from shared memory to the JavaScript Buffer, not end-to-end zero-copy storage or networking.
