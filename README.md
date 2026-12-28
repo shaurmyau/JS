@@ -5,7 +5,7 @@ Two independent Ubuntu/Linux demonstrations implemented primarily in JavaScript,
 | Project | Directory | Demonstrates |
 |---|---|---|
 | Nginx → Node.js MCP handoff | `nginx-node/` | Nginx parses HTTP headers, routes by MCP mirror headers and passes the accepted TCP descriptor with Unix `SCM_RIGHTS`. Node supports A (replay into the HTTP parser) and B (headers as envelope payload; read body from the transferred socket). |
-| Shared-memory multi-reader IPC | `zero-copy-ipc/` | Independent writer + three independent readers use `memfd`/`mmap`, per-reader `eventfd`, `epoll` and `timerfd`. Each reader copies a record into its own buffer before processing it. |
+| Shared-memory multi-reader IPC | `zero-copy-ipc/` | Independent writer + three independent readers use `memfd`/`mmap`, per-reader `eventfd`, `epoll` and `timerfd`. Readers parse JSON from mapped slots and forward payload views using `writev()`, without a private C payload copy. |
 
 ## Build and run
 
@@ -41,12 +41,12 @@ The module forwards only the raw HTTP header block and bytes already prefetched 
 
 ## Project 2: shared-memory IPC
 
-The writer publishes each payload once into a bounded `memfd` ring. Independent readers map the same pages and each reader copies the record into its own local buffer before writing it to a log, SQLite or UDP.
+The writer publishes each payload once into a bounded `memfd` ring. Independent readers map the same pages, validate JSON directly from the mapped record, and forward the original payload view with `writev()` without creating a private C payload buffer. The output pipe/Node stream remains a copying boundary, so the complete pipeline is not claimed to be end-to-end zero-copy.
 
 - The writer owns publication; readers own independent cursors.
 - Every reader receives the shared `memfd` and its own `eventfd` via `SCM_RIGHTS`.
 - `epoll` waits for sockets/events; `timerfd` provides periodic statistics and a recovery tick.
-- A slot is not reused until all active readers have advanced beyond it. If the ring is full, the writer drops the new record and increments `dropped`; it never overwrites unread data or waits for a slow reader.
+- A slot is not reused until all active readers have finished parsing and forwarding it. If the ring is full, the writer drops the new record and increments `dropped`; it never overwrites unread data or waits for a slow reader.
 - A reader's control-socket hangup triggers a final drain and exit. A new reader starts at `write_sequence + 1` and does not replay old events.
 
 This is an at-most-once, best-effort fan-out demo, not a durable message broker. It intentionally has bounded memory and a visible drop policy rather than an unbounded queue.

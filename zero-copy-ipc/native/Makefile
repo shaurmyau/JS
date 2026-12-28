@@ -2,10 +2,16 @@ CC ?= cc
 CFLAGS ?= -O3 -DNDEBUG -flto -std=c11 -Wall -Wextra -Wpedantic
 LDFLAGS ?= -flto
 BUILD := build
-COMMON := ipc_shared.h
+COMMON := ipc_shared.h json_view.h
 
-.PHONY: all clean
+.PHONY: all clean test-json
 all: $(BUILD)/ipc-writer $(BUILD)/ipc-reader
+
+$(BUILD)/json-view-test: ../tests/json-view-test.c json_view.h | $(BUILD)
+	$(CC) $(CFLAGS) $< $(LDFLAGS) -o $@
+
+test-json: $(BUILD)/json-view-test
+	./$(BUILD)/json-view-test
 
 $(BUILD):
 	mkdir -p $@

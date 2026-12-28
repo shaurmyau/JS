@@ -186,7 +186,7 @@ static int publish_record(ipc_shared_t *shared, peer_t peers[IPC_MAX_READERS],
     current = atomic_load_explicit(&shared->write_sequence, memory_order_relaxed);
     next = current + 1;
 
-    /* Do not reuse a slot until every reader has copied its previous record. */
+    /* Do not reuse a slot until every reader has finished consuming its previous record. */
     for (i = 0; i < IPC_MAX_READERS; i++) {
         ipc_reader_slot_t *reader = &shared->readers[i];
         uint64_t read_sequence;

@@ -135,13 +135,18 @@ def main() -> int:
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
             wait_for_bytes(fast.stderr, b"READY", 5, fast)
+            # Malformed JSON is rejected in-place; the following valid
+            # record must still be delivered to the same reader.
             marker = json.dumps({"kind": "reconnected", "ok": True}, separators=(",", ":")).encode()
+            writer.stdin.write(b'{"broken":}\n')
             writer.stdin.write(marker + b"\n")
             writer.stdin.flush()
 
             length = int.from_bytes(read_exact(fast.stdout, 4, 5), "big")
             payload = json.loads(read_exact(fast.stdout, length, 5))
             assert payload == {"kind": "reconnected", "ok": True}, payload
+            wait_for_bytes(fast.stderr, b"invalid JSON skipped", 5, fast)
+            print("direct mmap JSON parse / invalid-record skip: PASS")
             print("reader resubscription without replay: PASS")
 
             writer.stdin.close()

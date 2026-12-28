@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "ipc_shared.h"
+#include "json_view.h"
 
 #include <errno.h>
 #include <arpa/inet.h>
@@ -16,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define MAX_EVENTS 4
@@ -27,14 +29,29 @@ typedef struct {
 static volatile sig_atomic_t stopping = 0;
 static void on_signal(int signo) { (void) signo; stopping = 1; }
 
-static int write_all(int fd, const void *buffer, size_t length)
+/* The payload iovec points into mmap; the slot remains pinned until completion. */
+static int writev_all(int fd, const void *header, size_t header_length,
+                      const void *payload, size_t payload_length)
 {
-    const uint8_t *p = buffer;
-    while (length != 0) {
-        ssize_t n = write(fd, p, length);
-        if (n > 0) { p += n; length -= (size_t) n; continue; }
-        if (n == -1 && errno == EINTR) continue;
-        return -1;
+    struct iovec vectors[2] = {
+        { .iov_base = (void *) header, .iov_len = header_length },
+        { .iov_base = (void *) payload, .iov_len = payload_length }
+    };
+    int current = 0;
+    while (current < 2) {
+        ssize_t written = writev(fd, vectors + current, 2 - current);
+        size_t remaining;
+        if (written == -1 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        remaining = (size_t) written;
+        while (current < 2 && remaining >= vectors[current].iov_len) {
+            remaining -= vectors[current].iov_len;
+            current++;
+        }
+        if (current < 2 && remaining != 0) {
+            vectors[current].iov_base = (uint8_t *) vectors[current].iov_base + remaining;
+            vectors[current].iov_len -= remaining;
+        }
     }
     return 0;
 }
@@ -123,7 +140,6 @@ static int receive_shared_fds(int control_fd, ipc_welcome_t *welcome, int *memfd
 
 static int drain_records(ipc_shared_t *shared, uint32_t slot_index)
 {
-    uint8_t local_buffer[IPC_MAX_PAYLOAD];
     ipc_reader_slot_t *reader = &shared->readers[slot_index];
     uint64_t sequence = atomic_load_explicit(&reader->read_sequence, memory_order_acquire);
     uint64_t write_sequence = atomic_load_explicit(&shared->write_sequence, memory_order_acquire);
@@ -145,16 +161,19 @@ static int drain_records(ipc_shared_t *shared, uint32_t slot_index)
             fprintf(stderr, "[ipc-reader] invalid shared record length=%u\n", length);
             return -1;
         }
-        /* This is the reader's one intentional payload copy out of shared memory. */
-        memcpy(local_buffer, record->payload, length);
-
-        frame.length_be = htonl(length);
-        if (write_all(STDOUT_FILENO, &frame, sizeof(frame)) == -1
-            || write_all(STDOUT_FILENO, local_buffer, length) == -1) return -1;
-
+        /* Parse the JSON in place: the parser only walks this mmap-backed view. */
+        if (!ipc_json_validate_view(record->payload, length)) {
+            fprintf(stderr, "[ipc-reader] invalid JSON skipped: sequence=%llu role=%s\n",
+                    (unsigned long long) sequence, shared->readers[slot_index].role);
+            atomic_fetch_add_explicit(&reader->skipped, 1, memory_order_relaxed);
+        } else {
+            frame.length_be = htonl(length);
+            if (writev_all(STDOUT_FILENO, &frame, sizeof(frame), record->payload, length) == -1) return -1;
+            atomic_fetch_add_explicit(&reader->delivered, 1, memory_order_relaxed);
+        }
+        /* Release the slot only after parsing or the full writev() has finished. */
         sequence++;
         atomic_store_explicit(&reader->read_sequence, sequence, memory_order_release);
-        atomic_fetch_add_explicit(&reader->delivered, 1, memory_order_relaxed);
         write_sequence = atomic_load_explicit(&shared->write_sequence, memory_order_acquire);
     }
     return 0;
