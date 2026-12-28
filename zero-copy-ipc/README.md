@@ -55,11 +55,11 @@ The compact native implementation uses a fixed-size layout (`native/ipc_shared.h
 - one eventfd per reader, passed alongside the shared memfd using `SCM_RIGHTS`;
 - one `epoll` loop per native process, with `timerfd` used for periodic statistics/recovery instead of a polling sleep.
 
-The writer owns publication. It writes the payload and metadata into a slot before release-publishing the sequence number. Readers acquire-load the sequence, copy the payload to a private buffer, and only then release-store their cursor. No reader operates directly on another process's private memory.
+The writer owns publication. It writes the payload and metadata into a slot before release-publishing the sequence number. Readers acquire-load the sequence and validate JSON directly through the mapped slot pointer using a bounded, allocation-free parser. The parser walks the original bytes and does not create a payload copy. Valid records are forwarded with writev() from the mapped slot; the reader advances its cursor only after the complete frame has been accepted by its output pipe. Invalid JSON is counted as skipped.
 
 ### Slow readers and bounded memory
 
-A slot is not overwritten while any active reader has not advanced past it. When the ring is full, the writer drops the incoming record and increments a counter instead of blocking or overwriting data that a reader may still be copying. This gives bounded memory and predictable writer latency. It is an at-most-once, best-effort fan-out: drops are visible in writer statistics, not silently hidden. A reader reconnect/restart is a new subscription and starts at `write_sequence + 1`; it does not replay old records. The Unix control connection is also watched by the reader's epoll loop: on writer shutdown the reader drains the final published range, then exits.
+A slot is not overwritten while any active reader has not advanced past it. The cursor protects the entire direct-read lifetime: a reader does not release a slot until JSON parsing and the complete writev() transfer finish. When the ring is full, the writer drops the incoming record and increments a counter instead of blocking or overwriting data still in use. This gives bounded memory and predictable writer latency. It is an at-most-once, best-effort fan-out: drops are visible in writer statistics, not silently hidden. A reader reconnect/restart is a new subscription and starts at `write_sequence + 1`; it does not replay old records. The Unix control connection is also watched by the reader's epoll loop: on writer shutdown the reader drains the final published range, then exits.
 
 Each reader has a distinct eventfd because reading a shared eventfd consumes its counter and can leave other waiters asleep. The periodic timerfd tick is a recovery path if a notification is coalesced or an eventfd write is temporarily unavailable; correctness is based on the shared sequence/cursor state, not on eventfd counts.
 
@@ -68,6 +68,10 @@ Each reader has a distinct eventfd because reading a shared eventfd consumes its
 The default limits are intentionally small for the assignment and reduce cache footprint. Adjust `IPC_RING_CAPACITY`, `IPC_MAX_PAYLOAD` and `IPC_MAX_READERS` in `native/ipc_shared.h`, then rebuild. The current slot selection uses modulo, so a power-of-two capacity is not required; keeping it at 256 makes it easy to switch to a bit-mask index if profiling justifies that change. Do not remove the lock-free atomic checks or the release/acquire ordering unless replacing them with an equally rigorous cross-process synchronization scheme.
 
 For production use, add authentication/authorization for the Unix socket, explicit subscriber lifecycle/lease recovery, metrics export, a durable overflow strategy, and a protocol version negotiation. This sample intentionally favors compactness and deterministic local behavior over general-purpose broker features.
+
+### Copying boundary
+
+The reader no longer copies each payload into a private C buffer. JSON is structurally validated from the shared mapping, and writev() references that same mapping when forwarding the record. The kernel still copies bytes into the pipe buffer, and Node.js receives its own stream buffers; this is a zero-copy read/parse from shared memory, not an end-to-end zero-copy pipeline.
 
 ## Tests
 
@@ -78,6 +82,6 @@ npm run demo
 npm run test:stress
 ```
 
-- `npm test` checks the JavaScript pipe-frame decoder.
+- `npm test` checks the JavaScript pipe-frame decoder and the native in-place JSON parser.
 - `npm run demo` waits for all three readers to register, sends 20 records and verifies that the log, SQLite and UDP sinks have flushed all 20.
 - `npm run test:stress` intentionally stops consuming one reader's output pipe, confirms ring overflow increments `dropped`, kills that reader, reconnects another reader and verifies that only a new marker (not the old backlog) is delivered.
